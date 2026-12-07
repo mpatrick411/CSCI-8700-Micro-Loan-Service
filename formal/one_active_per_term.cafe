@@ -1,0 +1,528 @@
+-- =====================================================================
+-- CafeOBJ model of the requirement
+--   "Only one active application or loan per student per Term"
+--   Sources: FR-001.6 and FR-002.4 of the micro-loan specification.
+--
+-- Modelling idea
+--   Every LoanApplication, appeal and Loan is recorded as an activity
+--   period: the closed interval [from, until] of clock times during which
+--   it is active. The requirement holds at every instant exactly when no
+--   two records that belong to DIFFERENT applications, for the SAME
+--   student and the SAME Term, have intervals that intersect.
+--   An application, its appeal and the Loan created from it share one
+--   application id, so they count as one item (FR-001.6, FR-002.4).
+--
+-- Modelling note: back-to-back switch
+--   FR-001.6 refuses a new application submitted at the exact moment the
+--   previous item stops being active, so `conflict` compares inclusively.
+--   To ALLOW back-to-back instead, replace BOTH `<=t` comparisons in
+--   the `conflict` equation (module ENTITY) with `<t`, which TIME
+--   already defines. Do not change the `<=t` equations in TIME: `wf`,
+--   `add` and `close` rely on them and must stay inclusive.
+--
+-- Assumptions (not stated in the specification)
+--   A1  Time is a single global clock of natural-number ticks. The unit
+--       (seconds, minutes...) does not matter for this requirement.
+--   A3  A record that is still active has the end time `forever`.
+--   A6  Records of the same application id must belong to the same
+--       student and the same Term. Otherwise the FR-001.6 "one item"
+--       exemption could be abused.
+--   A7  A record whose end time is earlier than its start time is
+--       malformed and is rejected.
+--   A9 Students, Terms and applications are identified by natural
+--       numbers wrapped in constructors.
+--   A10 The other parts of FR-002.4 (the 7-day window, only one appeal,
+--       the officer routing) and all eligibility rules are out of scope.
+--       Only the "one active per student per Term" check is modelled.
+--   A11 A rejected `add` or `close` leaves a distinguished `rejected`
+--       state, and any later `add` or `close` on it stays `rejected`.
+--   A12 The collection is a history that only grows forward in time.
+--       "now" is the latest time already recorded (any start, or any end
+--       that is not `forever`). A new record must start at or after now,
+--       and a `close` must happen at or after now. There is no operation
+--       that deletes records: NFR-003.3 makes the audit trail append-only,
+--       and deleting would let a back-dated record slip past a conflict.
+--   A13 `close(I, T, L)` records that application I stopped being active
+--       at T (denied, expired, review resolved, fully repaid). It only
+--       fills in an end that was unknown (`forever` becomes T). It never
+--       changes an end that is already known. It is rejected if I has no
+--       open record. If I somehow has more than one open record, all of
+--       them are closed.
+-- =====================================================================
+
+
+-- ---------------------------------------------------------------------
+-- Time
+-- ---------------------------------------------------------------------
+mod! TIME {
+  -- A1: times are natural numbers (Time Conventions: windows are measured
+  -- from a "decision or approval timestamp").
+  pr(NAT)
+
+  -- FR-001.6 "A Loan is active until it is fully repaid." and
+  -- "An application is active unless it has been denied or has expired."
+  -- An entity that is still active has no end yet, so Time = Nat + forever (A3).
+  [ Nat < Time ]
+
+  -- FR-001.6 "A Loan is active until it is fully repaid." (open-ended end, A3)
+  op forever : -> Time {constr}
+
+  -- FR-001.6 "A new application submitted at that same moment overlaps it
+  -- and is refused." -> comparisons are inclusive.
+  op _<=t_ : Time Time -> Bool
+
+  -- Variables for the equations below (no spec sentence; notation only).
+  vars M N : Nat
+  var T : Time
+
+  -- FR-001.6 "at that same moment overlaps it": ordinary timestamps compare
+  -- as numbers, inclusive.
+  eq (M <=t N) = (M <= N) .
+  -- FR-001.6 "active until it is fully repaid": every time is <= an open end.
+  eq (T <=t forever) = true .
+  -- FR-001.6: a finished timestamp is never later than an open end.
+  eq (forever <=t M) = false .
+
+  -- Back-to-back switch (header modelling note): a strict comparison,
+  -- unused by default. Swap it into `conflict` (both comparisons) to allow
+  -- back-to-back submissions.
+  op _<t_ : Time Time -> Bool
+  -- Back-to-back switch: ordinary timestamps compare strictly.
+  eq (M <t N) = (M < N) .
+  -- FR-001.6 "active until it is fully repaid": every timestamp is before an open end.
+  eq (M <t forever) = true .
+  -- FR-001.6: an open end is never before anything.
+  eq (forever <t T) = false .
+
+  -- FR-001.6 "active unless it has been denied or has expired" / "active
+  -- until it is fully repaid": is this end still unknown? (used by close, A13)
+  op isOpen : Time -> Bool
+  -- A3: `forever` means still active.
+  eq isOpen(forever) = true .
+  -- A3: a numeric end means the record has finished.
+  eq isOpen(M) = false .
+
+  -- A12: the known time contributed by an end (0 if still open), for "now".
+  op endTick : Time -> Nat
+  -- A12: an open end contributes nothing to "now".
+  eq endTick(forever) = 0 .
+  -- A12: a finished end contributes its timestamp.
+  eq endTick(M) = M .
+
+  -- A12: the later of two timestamps (no spec sentence; arithmetic helper).
+  op maxT : Nat Nat -> Nat
+  -- A12: larger of the two.
+  eq maxT(M, N) = if (M <= N) then N else M fi .
+}
+
+
+-- ---------------------------------------------------------------------
+-- Identifiers
+-- ---------------------------------------------------------------------
+mod! IDS {
+  -- A9: identifiers are built from natural numbers.
+  pr(NAT)
+
+  -- FR-001.6 "A student shall have at most one active LoanApplication or
+  -- Loan per Term." -> the rule is keyed by student, by Term, and by
+  -- application.
+  [ StudentId TermId AppId ]
+
+  -- Domain Model, Actors: "Student" (A9).
+  op stu : Nat -> StudentId {constr}
+  -- Domain Model, Objects: "Term" (A9).
+  op trm : Nat -> TermId {constr}
+  -- Domain Model, Objects: "LoanApplication" (A9). FR-001.6 "An application
+  -- and the Loan created from it count as one item" -> one id per item.
+  op app : Nat -> AppId {constr}
+
+  -- FR-001.6 "per Term" / "A student shall have..." -> we must tell whether
+  -- two records are for the same student, Term or application.
+  op _=s_ : StudentId StudentId -> Bool
+  op _=p_ : TermId TermId -> Bool
+  op _=a_ : AppId AppId -> Bool
+
+  -- Variables for the equations below (no spec sentence; notation only).
+  vars M N : Nat
+
+  -- FR-001.6 "A student ...": same student iff same number (A9).
+  eq (stu(M) =s stu(N)) = (M == N) .
+  -- FR-001.6 "... per Term": same Term iff same number (A9).
+  eq (trm(M) =p trm(N)) = (M == N) .
+  -- FR-001.6 "count as one item" / FR-002.4 "another active application":
+  -- same item iff same number (A9).
+  eq (app(M) =a app(N)) = (M == N) .
+}
+
+
+-- ---------------------------------------------------------------------
+-- What kind of activity a record describes
+-- ---------------------------------------------------------------------
+mod! KIND {
+  -- FR-001.6 "at most one active LoanApplication or Loan" and
+  -- FR-002.4 "An appeal ... routes the application to a FinancialAidOfficer"
+  -- -> three kinds of activity can make a student "active" for a Term.
+  [ Kind ]
+
+  -- FR-001.6 "a LoanApplication is created when it is submitted" (application),
+  -- FR-001.6 "an application under appeal is active" (appeal),
+  -- FR-001.6 "A Loan is active until it is fully repaid" (loan); FR-001.6
+  -- "An application and the Loan created from it count as one item".
+  ops application appeal loan : -> Kind {constr}
+}
+
+
+-- ---------------------------------------------------------------------
+-- One activity record
+-- ---------------------------------------------------------------------
+mod! ENTITY {
+  -- FR-001.6 combines students, Terms, applications, kinds and time.
+  pr(IDS + TIME + KIND)
+
+  -- FR-001.6 "at most one active LoanApplication or Loan" -> one record per
+  -- active period of an item (FR-001.6 "count as one item"; FR-002.4 "An
+  -- appealed application becomes active again when the appeal is submitted").
+  [ Entity ]
+
+  -- FR-001.6 "A LoanApplication is created when it is submitted" (from) and
+  -- "active unless it has been denied or has expired" / "active until it is
+  -- fully repaid" (until). Fields: id, student, Term, kind, from, until.
+  op e : AppId StudentId TermId Kind Nat Time -> Entity {constr}
+
+  -- Variables for the equations below (no spec sentence; notation only).
+  vars I I1 I2 : AppId
+  vars S S1 S2 : StudentId
+  vars P P1 P2 : TermId
+  vars K K1 K2 : Kind
+  vars F F1 F2 : Nat
+  vars U U1 U2 : Time
+
+  -- A7: a record must not end before it starts (no spec sentence).
+  op wf : Entity -> Bool
+  -- A7: well-formed iff from <= until.
+  eq wf(e(I, S, P, K, F, U)) = (F <=t U) .
+
+  -- FR-001.6 "at most one active LoanApplication or Loan per Term" and
+  -- FR-002.4 "An appeal is refused if the student has another active
+  -- application or Loan for the Term." -> two records clash.
+  op conflict : Entity Entity -> Bool
+  -- FR-001.6 "An application and the Loan created from it count as one
+  -- item for this rule" (different application id), FR-001.6 "A student"
+  -- (same student), "per Term" (same Term), "active" at the same instant
+  -- (closed intervals intersect, FR-001.6 "submitted at that same moment
+  -- overlaps it").
+  eq conflict(e(I1, S1, P1, K1, F1, U1), e(I2, S2, P2, K2, F2, U2))
+     = (not (I1 =a I2)) and (S1 =s S2) and (P1 =p P2)
+       and (F1 <=t U2) and (F2 <=t U1) .
+
+  -- A6: one application id cannot be split across students or Terms
+  -- (no spec sentence; protects the FR-002.4 "another" exemption).
+  op inconsistent : Entity Entity -> Bool
+  -- A6: same id but a different student or a different Term.
+  eq inconsistent(e(I1, S1, P1, K1, F1, U1), e(I2, S2, P2, K2, F2, U2))
+     = (I1 =a I2) and (not ((S1 =s S2) and (P1 =p P2))) .
+
+  -- A12: a new record's start time, compared with "now" when it is added.
+  op start : Entity -> Nat
+  -- A12: the `from` field ("a LoanApplication is created when it is submitted", FR-001.6).
+  eq start(e(I, S, P, K, F, U)) = F .
+}
+
+
+-- ---------------------------------------------------------------------
+-- Collections of records, the requirement, add and close (no remove, A12)
+-- ---------------------------------------------------------------------
+mod! ELIST {
+  -- FR-001.6 is a property of all of a student's records together.
+  pr(ENTITY)
+
+  -- FR-001.6 applies to the whole collection; Result adds a rejected state (A11).
+  [ EList < Result ]
+
+  -- No records yet (no spec sentence; list notation).
+  op nil : -> EList {constr}
+  -- Add one record at the front (no spec sentence; list notation).
+  op _|_ : Entity EList -> EList {constr}
+  -- FR-002.4 "An appeal is refused ..." -> a refused addition (A11).
+  op rejected : -> Result {constr}
+
+  -- Variables for the equations below (no spec sentence; notation only).
+  vars E E2 : Entity
+  var L : EList
+  vars I I2 : AppId
+  var S : StudentId
+  var P : TermId
+  var K : Kind
+  vars F T : Nat
+  var U : Time
+
+  -- FR-001.6 / FR-002.4: does a record clash with any record in a list?
+  op clashes : Entity EList -> Bool
+  -- FR-001.6: nothing clashes with an empty collection.
+  eq clashes(E, nil) = false .
+  -- FR-001.6 "at most one active ... per Term" / FR-002.4 "another active
+  -- application or Loan" (conflict) and A6 (inconsistent).
+  eq clashes(E, E2 | L) = conflict(E, E2) or inconsistent(E, E2) or clashes(E, L) .
+
+  -- FR-001.6 "A student shall have at most one active LoanApplication or
+  -- Loan per Term." -> TRUE when the requirement holds for the collection.
+  op oneActivePerTerm : EList -> Bool
+  -- FR-001.6: an empty collection satisfies the requirement.
+  eq oneActivePerTerm(nil) = true .
+  -- FR-001.6: every record is well formed (A7) and clashes with no other
+  -- record; checking each record against those after it covers every pair.
+  eq oneActivePerTerm(E | L) = wf(E) and (not clashes(E, L)) and oneActivePerTerm(L) .
+
+  -- A12: "now" = the latest time already recorded in the history.
+  op now : EList -> Nat
+  -- A12: an empty history starts at time 0.
+  eq now(nil) = 0 .
+  -- A12: the largest start or known end over all records.
+  eq now(e(I, S, P, K, F, U) | L) = maxT(F, maxT(endTick(U), now(L))) .
+
+  -- FR-001.6 "a LoanApplication is created when it is submitted" (A12:
+  -- submitted now, not in the past) and "at most one active ... per Term".
+  op admits : Entity EList -> Bool
+  -- A12 + FR-001.6: starts at or after now, and the rule still holds.
+  eq admits(E, L) = (now(L) <= start(E)) and oneActivePerTerm(E | L) .
+
+  -- FR-001.6 "a LoanApplication is created when it is submitted",
+  -- FR-002.4 "An appeal creates an ExceptionReview", FR-005.1 a Loan record
+  -- on signing -> add a record only if FR-001.6 still holds afterwards.
+  op add : Entity Result -> Result
+  -- A11: once rejected, always rejected.
+  eq add(E, rejected) = rejected .
+  -- FR-001.6: accept when the record is not back-dated (A12) and the
+  -- requirement still holds with the new record.
+  ceq add(E, L) = E | L if admits(E, L) .
+  -- FR-002.4 "An appeal is refused if the student has another active
+  -- application or Loan for the Term" (and FR-001.6 / A12 for new submissions).
+  ceq add(E, L) = rejected if not admits(E, L) .
+
+  -- A13: does application I have a record whose end is still unknown?
+  op hasOpen : AppId EList -> Bool
+  -- A13: an empty history has no open record.
+  eq hasOpen(I, nil) = false .
+  -- A13: an open record with id I, or one further down the list.
+  eq hasOpen(I, e(I2, S, P, K, F, U) | L)
+     = ((I =a I2) and isOpen(U)) or hasOpen(I, L) .
+
+  -- FR-001.6 "active unless it has been denied or has expired" and
+  -- "active until it is fully repaid" -> fill in the end time T of every
+  -- open record of application I (A13). Records already closed keep their end.
+  op closeAt : AppId Nat EList -> EList
+  -- A13: nothing to close in an empty history.
+  eq closeAt(I, T, nil) = nil .
+  -- A13: replace `forever` by T on I's open records only.
+  eq closeAt(I, T, e(I2, S, P, K, F, U) | L)
+     = if ((I =a I2) and isOpen(U))
+       then e(I2, S, P, K, F, T) | closeAt(I, T, L)
+       else e(I2, S, P, K, F, U) | closeAt(I, T, L) fi .
+
+  -- FR-001.6 "denied", "expired", "fully repaid"; FR-003.5 a review that
+  -- expires; FR-004.3 an unsigned application that expires -> the event
+  -- that ends an application's or Loan's active period.
+  op close : AppId Nat Result -> Result
+  -- A11: closing in a rejected state stays rejected.
+  eq close(I, T, rejected) = rejected .
+  -- A13 + A12: I has an open record and T is not in the past -> close it.
+  -- (T >= now also gives T >= the record's start, so `wf` still holds.)
+  ceq close(I, T, L) = closeAt(I, T, L)
+      if hasOpen(I, L) and (now(L) <= T) .
+  -- A13 + A12: nothing open to close, or T is back-dated -> rejected.
+  ceq close(I, T, L) = rejected
+      if not (hasOpen(I, L) and (now(L) <= T)) .
+}
+
+
+-- ---------------------------------------------------------------------
+-- Test data
+-- ---------------------------------------------------------------------
+mod TEST {
+  -- Scenarios use the model above.
+  pr(ELIST)
+
+  -- AC-01 Background: "I have an outstanding tuition balance ... for the
+  -- Fall 2026 term" -> stu(1) is that student, trm(1) is Fall 2026,
+  -- trm(2) is Spring 2027, stu(2) is another student.
+  ops open0 denied10 withAppeal openLoan withLoan : -> EList
+
+  -- FR-001.6 "a LoanApplication is created when it is submitted": app(1)
+  -- submitted at 0 and still active (no decision yet). now = 0.
+  eq open0 = e(app(1), stu(1), trm(1), application, 0, forever) | nil .
+
+  -- FR-001.6 "An application is active unless it has been denied": app(1)
+  -- submitted at 0 and denied at 10, so active on [0, 10]. now = 10.
+  eq denied10 = e(app(1), stu(1), trm(1), application, 0, 10) | nil .
+
+  -- FR-002.4 / FR-001.6 "an application under appeal is active": app(1)
+  -- denied at 10, appealed at 12, review still open (FR-002.4). now = 12.
+  eq withAppeal = e(app(1), stu(1), trm(1), appeal, 12, forever)
+                | e(app(1), stu(1), trm(1), application, 0, 10) | nil .
+
+  -- FR-001.6 "A Loan is active until it is fully repaid": app(3) submitted
+  -- at 0, signed at 20 (becomes a Loan, FR-001.6), not yet repaid. now = 20.
+  eq openLoan = e(app(3), stu(1), trm(1), loan, 20, forever)
+              | e(app(3), stu(1), trm(1), application, 0, 20) | nil .
+
+  -- FR-001.6 "A Loan is active until it is fully repaid": the same Loan,
+  -- fully repaid at 150. now = 150.
+  eq withLoan = e(app(3), stu(1), trm(1), loan, 20, 150)
+              | e(app(3), stu(1), trm(1), application, 0, 20) | nil .
+}
+
+
+select TEST .
+
+-- =====================================================================
+-- Reductions that should be ACCEPTED (or evaluate to true)
+-- =====================================================================
+
+-- [OK-1] FR-001.6: the sample histories satisfy the requirement.
+--        Expected: true
+red oneActivePerTerm(open0) and oneActivePerTerm(denied10)
+    and oneActivePerTerm(withAppeal) and oneActivePerTerm(openLoan)
+    and oneActivePerTerm(withLoan) .
+
+-- [OK-2] FR-001.6 "An application is active unless it has been denied":
+--        app(1) was denied at 10; a new application at 11 is allowed.
+--        Expected: e(app(2),stu(1),trm(1),application,11,forever) | e(app(1),...,0,10) | nil
+red add(e(app(2), stu(1), trm(1), application, 11, forever), denied10) .
+
+-- [OK-3] FR-001.6 "per Term": an application for a DIFFERENT Term (Spring
+--        2027) at 5, overlapping app(1) which is still open, is allowed.
+--        Expected: e(app(2),stu(1),trm(2),application,5,forever) | e(app(1),...,0,forever) | nil
+red add(e(app(2), stu(1), trm(2), application, 5, forever), open0) .
+
+-- [OK-4] FR-001.6 "A student shall have...": a DIFFERENT student may apply
+--        for the same Term at the same time.
+--        Expected: e(app(2),stu(2),trm(1),application,5,forever) | e(app(1),...,0,forever) | nil
+red add(e(app(2), stu(2), trm(1), application, 5, forever), open0) .
+
+-- [OK-5] FR-002.4 "A denied student shall be able to submit one appeal":
+--        appealing the student's own denied application is not "another"
+--        application (FR-001.6, FR-002.4).
+--        Expected: e(app(1),stu(1),trm(1),appeal,12,forever) | ... | nil
+red add(e(app(1), stu(1), trm(1), appeal, 12, forever), denied10) .
+
+-- [OK-6] FR-001.6 "A Loan is active until it is fully repaid": the loan was
+--        repaid at 150, so a new application at 151 is allowed.
+--        Expected: e(app(4),stu(1),trm(1),application,151,forever) | ... | nil
+red add(e(app(4), stu(1), trm(1), application, 151, forever), withLoan) .
+
+-- [OK-7] close (A13), FR-001.6 "denied": app(1) open since 0 is denied at
+--        10. The open end becomes 10; the result equals denied10.
+--        Expected: e(app(1),stu(1),trm(1),application,0,10) | nil
+red close(app(1), 10, open0) .
+
+-- [OK-8] close then add, FR-001.6: app(1) open since 0, denied at 10,
+--        then app(2) submitted at 11. (Before `close` existed, the only
+--        way to get here was deleting app(1).)
+--        Expected: e(app(2),stu(1),trm(1),application,11,forever) | e(app(1),...,0,10) | nil
+red add(e(app(2), stu(1), trm(1), application, 11, forever), close(app(1), 10, open0)) .
+
+-- [OK-9] close for repayment, FR-001.6 "A Loan is active until it is fully
+--        repaid": the open Loan is repaid at 150, then app(4) at 151.
+--        Only the open `loan` record changes; the closed `application`
+--        record of app(3) keeps its end 20 (A13).
+--        Expected: e(app(4),stu(1),trm(1),application,151,forever)
+--                  | e(app(3),stu(1),trm(1),loan,20,150)
+--                  | e(app(3),stu(1),trm(1),application,0,20) | nil
+red add(e(app(4), stu(1), trm(1), application, 151, forever), close(app(3), 150, openLoan)) .
+
+-- [OK-10] Full lifecycle, FR-001.6 + FR-002.4 + FR-003.5: submit at 0,
+--         denied at 10, appealed at 12, review expires/denies at 15, a
+--         new application at 16.
+--         Expected: e(app(2),stu(1),trm(1),application,16,forever)
+--                   | e(app(1),stu(1),trm(1),appeal,12,15)
+--                   | e(app(1),stu(1),trm(1),application,0,10) | nil
+red add(e(app(2), stu(1), trm(1), application, 16, forever),
+        close(app(1), 15,
+              add(e(app(1), stu(1), trm(1), appeal, 12, forever),
+                  close(app(1), 10, open0)))) .
+
+-- =====================================================================
+-- Reductions that should be REJECTED (or evaluate to false)
+-- =====================================================================
+
+-- [NO-1] Back-to-back (FR-001.6): app(1) is denied at 10 and app(2) is
+--        submitted at exactly 10. At instant 10 both count as active.
+--        Expected: rejected
+red add(e(app(2), stu(1), trm(1), application, 10, forever), denied10) .
+
+-- [NO-2] Overlapping (FR-001.6): app(2) is submitted at 5 while app(1)
+--        (submitted at 0) is still open. 5 is not in the past (now = 0),
+--        so the rejection comes from the overlap alone.
+--        Expected: rejected
+red add(e(app(2), stu(1), trm(1), application, 5, forever), open0) .
+
+-- [NO-3] FR-002.4 "An appeal is refused if the student has another active
+--        application or Loan for the Term": app(2) is active from 11, so
+--        the appeal of app(1) at 12 is refused.
+--        Expected: rejected
+red add(e(app(1), stu(1), trm(1), appeal, 12, forever),
+        e(app(2), stu(1), trm(1), application, 11, forever) | denied10) .
+
+-- [NO-4] FR-001.6 "A Loan is active until it is fully repaid": a new
+--        application at 100 while the Loan is still open (not repaid).
+--        Expected: rejected
+red add(e(app(4), stu(1), trm(1), application, 100, forever), openLoan) .
+
+-- [NO-5] Back-to-back with a Loan (FR-001.6): a new application at
+--        exactly 150, the instant of full repayment.
+--        Expected: rejected
+red add(e(app(4), stu(1), trm(1), application, 150, forever), withLoan) .
+
+-- [NO-6] FR-001.6 "an application under appeal is active": a new
+--        application while the appeal is open.
+--        Expected: rejected
+red add(e(app(2), stu(1), trm(1), application, 20, forever), withAppeal) .
+
+-- [NO-7] A6: reusing app(1)'s id for a different Term is malformed.
+--        Expected: rejected
+red add(e(app(1), stu(1), trm(2), application, 50, forever), denied10) .
+
+-- [NO-8] A7: a record that ends before it starts.
+--        Expected: rejected
+red add(e(app(2), stu(1), trm(1), application, 30, 20), denied10) .
+
+-- [NO-9] FR-001.6 as a check on a whole collection that breaks the rule
+--        (two overlapping open applications, same student and Term).
+--        Expected: false
+red oneActivePerTerm(e(app(2), stu(1), trm(1), application, 5, forever)
+                     | e(app(1), stu(1), trm(1), application, 0, forever) | nil) .
+
+-- [NO-10] A11: once a step is rejected, later steps stay rejected.
+--         Expected: rejected
+red add(e(app(9), stu(9), trm(9), application, 0, forever),
+        add(e(app(2), stu(1), trm(1), application, 10, forever), denied10)) .
+
+-- [NO-11] Back-to-back through close (FR-001.6): app(1) is denied at
+--         10 via close, and app(2) is submitted at exactly 10.
+--         Expected: rejected
+red add(e(app(2), stu(1), trm(1), application, 10, forever), close(app(1), 10, open0)) .
+
+-- [NO-12] Back-dated record (A12): app(1) was active on [0, 10]. app(2)
+--         is submitted at 5, which is before now (10). This is the case
+--         that `remove` used to let through after deleting app(1).
+--         Expected: rejected
+red add(e(app(2), stu(1), trm(1), application, 5, forever), close(app(1), 10, open0)) .
+
+-- [NO-13] Back-dated record with no conflict at all (A12): a different
+--         student and a different Term, but submitted at 5 when now = 10.
+--         Expected: rejected
+red add(e(app(2), stu(2), trm(2), application, 5, forever), denied10) .
+
+-- [NO-14] close with nothing open (A13): app(1) was already denied at 10;
+--         closing it again at 20 would rewrite a known end.
+--         Expected: rejected
+red close(app(1), 20, denied10) .
+
+-- [NO-15] Back-dated close (A12): stu(2)'s app(2) started at 8, so now =
+--         8; denying app(1) at 5 would rewrite the past.
+--         Expected: rejected
+red close(app(1), 5, e(app(2), stu(2), trm(1), application, 8, forever) | open0) .
+
+-- [NO-16] close of an unknown application (A13): app(7) has no record.
+--         Expected: rejected
+red close(app(7), 20, open0) .
